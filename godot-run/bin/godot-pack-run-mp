@@ -1,0 +1,467 @@
+#!/usr/bin/env bash
+# godot-pack-run-mp — launch and drive 2-4 Godot instances simultaneously
+#
+# Wraps godot-pack-run for multi-peer local-only ENet testing. Relies on the
+# target Godot project having the `dev_netcode.gd` autoload installed and the
+# `--dev-netcode=server|client` CLI flags wired up.
+#
+# Usage:
+#   godot-pack-run-mp launch --project PATH [options]
+#   godot-pack-run-mp status
+#   godot-pack-run-mp screenshot NAME        # captures from all instances
+#   godot-pack-run-mp screenshot NAME --instance N
+#   godot-pack-run-mp cmd INSTANCE COMMAND...  # run any godot-pack-run command
+#   godot-pack-run-mp qa-snapshot NAME       # cross-peer structural QA snapshot
+#   godot-pack-run-mp quit                   # quit all instances
+#
+# Options (launch):
+#   --peers N              number of instances (default 2 — 1 host + 1 client)
+#   --port PORT            ENet port (default 7777)
+#   --resolution WxH|N     forwarded to each instance
+#   --rendering-driver D   opengl3|vulkan|d3d12 (default: project.godot value)
+#                          Use opengl3 if 4× D3D12 contexts overload the GPU.
+#
+# State:
+#   Each instance uses slug "{parent-slug}-mp-{i}" so PID/state/channel dirs
+#   don't collide. Instance 0 is the host.
+#
+# Env:
+#   GODOT_PACK_GODOT_BIN   Godot executable (required — must be GodotSteam-
+#                          enabled if the target project imports Steam)
+#
+# Exit codes:
+#   0 on success, 1 on command error, 2 if instances aren't running when
+#   a non-launch command is issued.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+RUN_BIN="$SCRIPT_DIR/godot-pack-run"
+
+if [ ! -x "$RUN_BIN" ]; then
+  echo "[godot-pack-run-mp] godot-pack-run missing at $RUN_BIN" >&2
+  exit 1
+fi
+
+STATE_INDEX="$HOME/.godot-pack/mp-instances.json"  # tracks active mp session
+
+# ───────────────────────────────────────────────────────────────────────
+# Helpers
+
+log() { printf '[godot-pack-run-mp] %s\n' "$*" >&2; }
+err() { printf '[godot-pack-run-mp] %s\n' "$*" >&2; }
+
+# Resolve parent project slug (for namespacing). Prefer git basename of
+# --project PATH if present, else CWD basename.
+resolve_parent_slug() {
+  local project_dir="$1"
+  if [ -n "$project_dir" ] && [ -d "$project_dir" ]; then
+    basename "$project_dir"
+  else
+    basename "$PWD"
+  fi
+}
+
+instance_slug() {
+  # $1 = parent slug, $2 = instance index
+  printf '%s-mp-%d' "$1" "$2"
+}
+
+# Run godot-pack-run with instance-scoped GODOT_PACK_SLUG env.
+run_on_instance() {
+  local parent_slug="$1"; shift
+  local instance="$1"; shift
+  local slug
+  slug=$(instance_slug "$parent_slug" "$instance")
+  GODOT_PACK_SLUG="$slug" "$RUN_BIN" "$@"
+}
+
+# ───────────────────────────────────────────────────────────────────────
+# launch
+
+cmd_launch() {
+  local project_dir=""
+  local peers=2
+  local port=7777
+  local resolution=""
+  local rendering_driver=""
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --project) project_dir="$2"; shift 2 ;;
+      --peers) peers="$2"; shift 2 ;;
+      --port) port="$2"; shift 2 ;;
+      --resolution) resolution="$2"; shift 2 ;;
+      --rendering-driver) rendering_driver="$2"; shift 2 ;;
+      *) err "unknown launch arg: $1"; exit 1 ;;
+    esac
+  done
+
+  if [ -z "$project_dir" ] && [ -f "$PWD/project.godot" ]; then
+    project_dir="$PWD"
+  fi
+  if [ -z "$project_dir" ] || [ ! -f "$project_dir/project.godot" ]; then
+    err "no Godot project found. Pass --project PATH."
+    exit 1
+  fi
+
+  if [ "$peers" -lt 2 ] || [ "$peers" -gt 4 ]; then
+    err "peers must be 2-4 (got $peers)"
+    exit 1
+  fi
+
+  local parent_slug
+  parent_slug=$(resolve_parent_slug "$project_dir")
+  log "launching $peers-peer mp session"
+  log "  project      : $project_dir"
+  log "  parent slug  : $parent_slug"
+  log "  port         : $port"
+  [ -n "$resolution" ] && log "  resolution   : $resolution"
+  [ -n "$rendering_driver" ] && log "  rendering    : $rendering_driver"
+
+  # Build common Godot args passed via GODOT_PACK_EXTRA_ARGS (honored by
+  # godot-pack-run v1.2 patch below).
+  local extra_args="--dev-netcode-port=$port"
+  [ -n "$rendering_driver" ] && extra_args="$extra_args --rendering-driver $rendering_driver"
+
+  # Launch host (instance 0) — waits for peers-1 clients.
+  local host_args="--dev-netcode=server --dev-netcode-peers=$((peers - 1))"
+  log "launching instance 0 (server, waiting for $((peers - 1)) client(s))"
+  local launch_cmd_args=( launch --project "$project_dir" --off-screen )
+  [ -n "$resolution" ] && launch_cmd_args+=( --resolution "$resolution" )
+
+  GODOT_PACK_EXTRA_ARGS="$extra_args $host_args" \
+    run_on_instance "$parent_slug" 0 "${launch_cmd_args[@]}" > /dev/null
+
+  # Brief pause so server binds port before clients connect.
+  sleep 1
+
+  # Launch clients 1..N-1
+  local i
+  for i in $(seq 1 $((peers - 1))); do
+    log "launching instance $i (client)"
+    GODOT_PACK_EXTRA_ARGS="$extra_args --dev-netcode=client" \
+      run_on_instance "$parent_slug" "$i" "${launch_cmd_args[@]}" > /dev/null
+  done
+
+  # Record session state
+  mkdir -p "$(dirname "$STATE_INDEX")"
+  cat > "$STATE_INDEX" <<JSON
+{
+  "parent_slug": "$parent_slug",
+  "project": "$project_dir",
+  "peers": $peers,
+  "port": $port,
+  "launched_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+JSON
+
+  log "all $peers instances ready"
+  log "session state: $STATE_INDEX"
+}
+
+# ───────────────────────────────────────────────────────────────────────
+# status
+
+cmd_status() {
+  if [ ! -f "$STATE_INDEX" ]; then
+    err "no active mp session (looking for $STATE_INDEX)"
+    exit 2
+  fi
+  local parent_slug peers
+  parent_slug=$(grep -o '"parent_slug": "[^"]*"' "$STATE_INDEX" | cut -d'"' -f4)
+  peers=$(grep -o '"peers": [0-9]*' "$STATE_INDEX" | cut -d: -f2 | tr -d ' ')
+
+  printf 'mp session\n'
+  printf '  parent slug : %s\n' "$parent_slug"
+  printf '  peers       : %s\n' "$peers"
+  printf '  state       : %s\n' "$STATE_INDEX"
+  printf '\n'
+
+  local i
+  for i in $(seq 0 $((peers - 1))); do
+    local role="client"
+    [ "$i" = "0" ] && role="server"
+    printf '── instance %d (%s) ──\n' "$i" "$role"
+    run_on_instance "$parent_slug" "$i" status 2>/dev/null || printf '  (not running)\n'
+    printf '\n'
+  done
+}
+
+# ───────────────────────────────────────────────────────────────────────
+# screenshot
+
+cmd_screenshot() {
+  local name=""
+  local instance=""
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --instance) instance="$2"; shift 2 ;;
+      -*) err "unknown screenshot arg: $1"; exit 1 ;;
+      *) if [ -z "$name" ]; then name="$1"; fi; shift ;;
+    esac
+  done
+
+  if [ -z "$name" ]; then
+    err "screenshot requires a NAME"
+    exit 1
+  fi
+  if [ ! -f "$STATE_INDEX" ]; then
+    err "no active mp session"
+    exit 2
+  fi
+
+  local parent_slug peers
+  parent_slug=$(grep -o '"parent_slug": "[^"]*"' "$STATE_INDEX" | cut -d'"' -f4)
+  peers=$(grep -o '"peers": [0-9]*' "$STATE_INDEX" | cut -d: -f2 | tr -d ' ')
+
+  if [ -n "$instance" ]; then
+    # Single instance
+    run_on_instance "$parent_slug" "$instance" screenshot "$name"
+    return $?
+  fi
+
+  # All instances — capture in parallel for minimal frame-skew
+  local i pids=()
+  for i in $(seq 0 $((peers - 1))); do
+    local per_name="${name}-peer${i}"
+    run_on_instance "$parent_slug" "$i" screenshot "$per_name" > /dev/null &
+    pids+=($!)
+  done
+  local rc=0
+  for pid in "${pids[@]}"; do
+    wait "$pid" || rc=1
+  done
+  if [ "$rc" = "0" ]; then
+    log "captured $peers screenshots: ${name}-peer0.png .. ${name}-peer$((peers - 1)).png"
+  fi
+  return $rc
+}
+
+# ───────────────────────────────────────────────────────────────────────
+# cmd (pass-through)
+
+cmd_forward() {
+  local instance="$1"; shift
+  if [ ! -f "$STATE_INDEX" ]; then
+    err "no active mp session"
+    exit 2
+  fi
+  local parent_slug
+  parent_slug=$(grep -o '"parent_slug": "[^"]*"' "$STATE_INDEX" | cut -d'"' -f4)
+  run_on_instance "$parent_slug" "$instance" "$@"
+}
+
+# ───────────────────────────────────────────────────────────────────────
+# qa-snapshot — cross-peer structural QA snapshot
+#
+# For every active instance: capture a screenshot + get-state in parallel,
+# then compare across peers. Structural-lockstep (not pixel-lockstep): peers
+# should agree on scene, player count, and roughly agree on fps. Different
+# camera positions / particle seeds are expected per-peer and NOT a defect.
+#
+# Emits a markdown report with per-peer evidence + PASS/WARN/FAIL verdict.
+
+cmd_qa_snapshot() {
+  local name=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -*) err "unknown qa-snapshot arg: $1"; exit 1 ;;
+      *) if [ -z "$name" ]; then name="$1"; fi; shift ;;
+    esac
+  done
+  if [ -z "$name" ]; then
+    err "qa-snapshot requires a NAME"
+    exit 1
+  fi
+  if [ ! -f "$STATE_INDEX" ]; then
+    err "no active mp session"
+    exit 2
+  fi
+
+  local parent_slug peers
+  parent_slug=$(grep -o '"parent_slug": "[^"]*"' "$STATE_INDEX" | cut -d'"' -f4)
+  peers=$(grep -o '"peers": [0-9]*' "$STATE_INDEX" | cut -d: -f2 | tr -d ' ')
+
+  local report_dir="$HOME/.godot-pack/projects/${parent_slug}-mp-qa"
+  mkdir -p "$report_dir"
+  local report_file="$report_dir/${name}-report.md"
+  local state_dir="$report_dir/${name}-states"
+  mkdir -p "$state_dir"
+
+  log "cross-peer qa-snapshot '$name' across $peers peer(s)"
+
+  # Capture state + screenshot from every peer in parallel.
+  local i pids=()
+  for i in $(seq 0 $((peers - 1))); do
+    (
+      run_on_instance "$parent_slug" "$i" get-state > "$state_dir/peer${i}.json" 2>&1
+      run_on_instance "$parent_slug" "$i" screenshot "${name}-peer${i}" > /dev/null 2>&1
+    ) &
+    pids+=($!)
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || true
+  done
+
+  # Parse each peer's state (result JSON from godot-pack-run has a "result" obj).
+  local scenes=() fps_vals=() node_counts=() state_ok_count=0
+  for i in $(seq 0 $((peers - 1))); do
+    local js="$state_dir/peer${i}.json"
+    # godot-pack-run emits one-line JSON per command.
+    local scene fps nodes ok
+    scene=$(grep -o '"scene":\s*"[^"]*"' "$js" 2>/dev/null | head -1 | cut -d'"' -f4)
+    fps=$(grep -o '"fps":\s*[0-9.]*' "$js" 2>/dev/null | head -1 | cut -d: -f2 | tr -d ' ')
+    nodes=$(grep -o '"node_count":\s*[0-9]*' "$js" 2>/dev/null | head -1 | cut -d: -f2 | tr -d ' ')
+    ok=$(grep -o '"ok":\s*\(true\|false\)' "$js" 2>/dev/null | head -1 | cut -d: -f2 | tr -d ' ')
+    scenes+=("${scene:-UNKNOWN}")
+    fps_vals+=("${fps:-0}")
+    node_counts+=("${nodes:-0}")
+    [ "$ok" = "true" ] && state_ok_count=$((state_ok_count + 1))
+  done
+
+  # Structural checks.
+  local verdict="PASS"
+  local warnings=()
+  local failures=()
+
+  # Check 1: all peers in the same scene.
+  local first_scene="${scenes[0]}"
+  local scene_mismatch=0
+  for s in "${scenes[@]}"; do
+    if [ "$s" != "$first_scene" ]; then scene_mismatch=1; fi
+  done
+  if [ "$scene_mismatch" = "1" ]; then
+    verdict="FAIL"
+    failures+=("Peers are not in the same scene: ${scenes[*]}")
+  fi
+
+  # Check 2: state probe OK on every peer.
+  if [ "$state_ok_count" -lt "$peers" ]; then
+    verdict="FAIL"
+    failures+=("get-state ok on $state_ok_count/$peers peers")
+  fi
+
+  # Check 3: fps above 30 on every peer.
+  for i in $(seq 0 $((peers - 1))); do
+    local f="${fps_vals[$i]}"
+    local int_f
+    int_f=$(printf '%.0f' "${f:-0}")
+    if [ "$int_f" -lt 30 ]; then
+      [ "$verdict" = "PASS" ] && verdict="WARN"
+      warnings+=("peer${i} fps=$f (below 30)")
+    fi
+  done
+
+  # Check 4: node counts roughly agree (within 10% spread).
+  local min_nodes=${node_counts[0]} max_nodes=${node_counts[0]}
+  for n in "${node_counts[@]}"; do
+    if [ "$n" -lt "$min_nodes" ]; then min_nodes="$n"; fi
+    if [ "$n" -gt "$max_nodes" ]; then max_nodes="$n"; fi
+  done
+  if [ "$min_nodes" -gt 0 ]; then
+    local spread_pct=$(( (max_nodes - min_nodes) * 100 / min_nodes ))
+    if [ "$spread_pct" -gt 10 ]; then
+      [ "$verdict" = "PASS" ] && verdict="WARN"
+      warnings+=("node count spread ${spread_pct}% (min=$min_nodes max=$max_nodes)")
+    fi
+  fi
+
+  # Write report.
+  {
+    printf '# Cross-peer QA snapshot: %s\n\n' "$name"
+    printf '**Timestamp:** %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '**Parent project:** %s\n' "$parent_slug"
+    printf '**Peers:** %d\n' "$peers"
+    printf '**Verdict:** **%s**\n\n' "$verdict"
+
+    printf '## Per-peer state\n\n'
+    printf '| Peer | Role | Scene | FPS | Node count | Screenshot |\n'
+    printf '|---|---|---|---|---|---|\n'
+    for i in $(seq 0 $((peers - 1))); do
+      local role="client"
+      [ "$i" = "0" ] && role="server"
+      local ss_path
+      ss_path="$HOME/.godot-pack/projects/${parent_slug}-mp-${i}/godot-run-channel/screenshots/${name}-peer${i}.png"
+      printf '| %d | %s | `%s` | %s | %s | `%s` |\n' \
+        "$i" "$role" "${scenes[$i]}" "${fps_vals[$i]}" "${node_counts[$i]}" "$ss_path"
+    done
+    printf '\n'
+
+    printf '## Structural checks\n\n'
+    if [ ${#failures[@]} -eq 0 ] && [ ${#warnings[@]} -eq 0 ]; then
+      printf 'All checks passed.\n'
+    else
+      if [ ${#failures[@]} -gt 0 ]; then
+        printf '### Failures\n'
+        for f in "${failures[@]}"; do printf -- '- %s\n' "$f"; done
+        printf '\n'
+      fi
+      if [ ${#warnings[@]} -gt 0 ]; then
+        printf '### Warnings\n'
+        for w in "${warnings[@]}"; do printf -- '- %s\n' "$w"; done
+        printf '\n'
+      fi
+    fi
+
+    printf '## Evidence\n\n'
+    printf -- '- Per-peer raw state: `%s/`\n' "$state_dir"
+    printf -- '- Report: `%s`\n' "$report_file"
+  } > "$report_file"
+
+  # Stdout summary.
+  printf '[godot-pack-run-mp] qa-snapshot verdict: %s\n' "$verdict"
+  printf '[godot-pack-run-mp] report: %s\n' "$report_file"
+  [ ${#failures[@]} -gt 0 ] && printf '[godot-pack-run-mp] failures: %d\n' "${#failures[@]}"
+  [ ${#warnings[@]} -gt 0 ] && printf '[godot-pack-run-mp] warnings: %d\n' "${#warnings[@]}"
+
+  # Exit non-zero on FAIL so CI / scripts can gate on it.
+  if [ "$verdict" = "FAIL" ]; then
+    return 1
+  fi
+  return 0
+}
+
+# ───────────────────────────────────────────────────────────────────────
+# quit
+
+cmd_quit() {
+  if [ ! -f "$STATE_INDEX" ]; then
+    log "no active mp session; nothing to quit"
+    return 0
+  fi
+  local parent_slug peers
+  parent_slug=$(grep -o '"parent_slug": "[^"]*"' "$STATE_INDEX" | cut -d'"' -f4)
+  peers=$(grep -o '"peers": [0-9]*' "$STATE_INDEX" | cut -d: -f2 | tr -d ' ')
+
+  local i
+  for i in $(seq 0 $((peers - 1))); do
+    log "quit instance $i"
+    run_on_instance "$parent_slug" "$i" quit > /dev/null 2>&1 || true
+  done
+  rm -f "$STATE_INDEX"
+  log "all instances quit; session cleared"
+}
+
+# ───────────────────────────────────────────────────────────────────────
+# Dispatch
+
+if [ $# -lt 1 ]; then
+  err "usage: godot-pack-run-mp {launch|status|screenshot|cmd|quit} ..."
+  exit 1
+fi
+
+SUBCMD="$1"; shift
+case "$SUBCMD" in
+  launch) cmd_launch "$@" ;;
+  status) cmd_status "$@" ;;
+  screenshot) cmd_screenshot "$@" ;;
+  qa-snapshot) cmd_qa_snapshot "$@" ;;
+  cmd)
+    if [ $# -lt 2 ]; then err "cmd requires INSTANCE COMMAND..."; exit 1; fi
+    cmd_forward "$@"
+    ;;
+  quit) cmd_quit "$@" ;;
+  *) err "unknown command: $SUBCMD"; exit 1 ;;
+esac

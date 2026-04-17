@@ -1,0 +1,31 @@
+# godot-api bootstrap output — regenerated from pinned Godot source via
+# godot-api/tools/ensure_doc_api.sh on first setup. ~14 MB. Keep out of git.
+godot-api/doc_api/
+godot-api/doc_source/
+
+# Python byte-cache from the XML-to-markdown converter
+__pycache__/
+*.pyc
+
+# Godot editor cache + import metadata from the test fixture
+godot-run/test-fixture/.godot/
+godot-run/test-fixture/**/*.import
+
+# GUT JUnit output + godot-test run logs (transient)
+godot-run/test-fixture/test-results/
+godot-test/test-results/
+
+# Godot binary — you provide your own; don't commit
+Godot_v*-stable_win64.exe/
+Godot_v*-stable_win64.exe
+Godot_v*.app/
+
+# OS + editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# In-tree .godot cache (in case a Godot run ever touches the repo root)
+.godot/

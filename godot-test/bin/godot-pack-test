@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# godot-pack-test - run GUT test suite headless and print parseable results.
+#
+# Wraps the GUT command-line runner with the Godot flags we know work on
+# Windows 11 + Godot 4.6.2 + GUT 9.6.0+, parses the emitted JUnit XML via
+# junit_parse.py, and prints a human-readable summary. Exit code mirrors
+# GUT's result.
+#
+# Usage:
+#   godot-pack-test [--project PATH] [--tests res://PATH]
+#                   [--junit-out res://PATH] [--timeout N]
+#                   [--skip-import] [--json] [-h|--help]
+#
+# Environment:
+#   GODOT_PACK_GODOT_BIN  path to Godot executable (required)
+#   GODOT_PACK_PROJECT    target project dir
+#
+# Exit codes:
+#   0  all tests passed
+#   1  one or more tests failed
+#   2  setup error (binary missing, project not found, XML missing)
+#   3  timeout
+
+set -u
+
+GODOT_PACK_TEST_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+LIB_DIR="$GODOT_PACK_TEST_DIR/lib"
+JUNIT_PARSE="$LIB_DIR/junit_parse.py"
+
+# ─── Helpers ─────────────────────────────────────────────────────────
+
+err() { printf '[godot-pack-test] %s\n' "$*" >&2; }
+log() { printf '[godot-pack-test] %s\n' "$*"; }
+
+posix_to_windows() {
+  local p="$1"
+  if [[ "$p" =~ ^/([a-zA-Z])/(.*)$ ]]; then
+    local drive="${BASH_REMATCH[1]}"
+    local rest="${BASH_REMATCH[2]}"
+    printf '%s' "${drive^^}:/$rest"
+  else
+    printf '%s' "$p"
+  fi
+}
+
+discover_godot_bin() {
+  if [ -n "${GODOT_PACK_GODOT_BIN:-}" ] && [ -x "$GODOT_PACK_GODOT_BIN" ]; then
+    printf '%s' "$GODOT_PACK_GODOT_BIN"
+    return 0
+  fi
+  if command -v godot >/dev/null 2>&1; then
+    command -v godot
+    return 0
+  fi
+  return 1
+}
+
+discover_project() {
+  if [ -n "${GODOT_PACK_PROJECT:-}" ] && [ -f "$GODOT_PACK_PROJECT/project.godot" ]; then
+    printf '%s' "$GODOT_PACK_PROJECT"
+    return 0
+  fi
+  if [ -f "$PWD/project.godot" ]; then
+    printf '%s' "$PWD"
+    return 0
+  fi
+  return 1
+}
+
+detect_python() {
+  local _py
+  for _py in python3 python "py -3"; do
+    if eval "$_py --version" 2>&1 | grep -qE '^Python 3\.'; then
+      if eval "$_py -c 'print(1)'" >/dev/null 2>&1; then
+        printf '%s' "$_py"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+usage() {
+  cat <<USAGE
+Usage: godot-pack-test [OPTIONS]
+
+Run the GUT test suite in a Godot project headless and print a
+machine-parseable + human-readable summary.
+
+Options:
+  --project PATH          Godot project dir (default: autodetect project.godot in CWD
+                          or GODOT_PACK_PROJECT env var)
+  --tests res://PATH      GUT -gdir arg (default: res://tests)
+  --junit-out res://PATH  JUnit XML output path relative to project
+                          (default: res://test-results/results.xml)
+  --timeout N             Kill Godot after N seconds (default: 300)
+  --skip-import           Skip the first-run 'godot --headless --import' pass
+  --json                  Print full JSON from junit_parse.py instead of summary
+  -h|--help               Show this text
+
+Environment:
+  GODOT_PACK_GODOT_BIN    Path to Godot executable (required)
+  GODOT_PACK_PROJECT      Target project dir
+
+Exit codes:
+  0  all tests passed
+  1  one or more tests failed
+  2  setup error (binary missing, project not found, JUnit XML missing)
+  3  timeout
+USAGE
+}
+
+# ─── Arg parsing ─────────────────────────────────────────────────────
+
+PROJECT=""
+TESTS="res://tests"
+JUNIT_OUT="res://test-results/results.xml"
+TIMEOUT_SEC=300
+SKIP_IMPORT=0
+JSON_MODE=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --project)    PROJECT="$2"; shift 2 ;;
+    --tests)      TESTS="$2"; shift 2 ;;
+    --junit-out)  JUNIT_OUT="$2"; shift 2 ;;
+    --timeout)    TIMEOUT_SEC="$2"; shift 2 ;;
+    --skip-import) SKIP_IMPORT=1; shift ;;
+    --json)       JSON_MODE=1; shift ;;
+    -h|--help)    usage; exit 0 ;;
+    *)            err "unknown arg: $1"; usage >&2; exit 2 ;;
+  esac
+done
+
+# ─── Discovery ───────────────────────────────────────────────────────
+
+GODOT_BIN="$(discover_godot_bin || true)"
+if [ -z "$GODOT_BIN" ]; then
+  err "GODOT_PACK_GODOT_BIN not set and 'godot' not on PATH"
+  err "Example: export GODOT_PACK_GODOT_BIN=/c/path/to/Godot_v4.6.2-stable_win64_console.exe"
+  exit 2
+fi
+
+if [ -z "$PROJECT" ]; then
+  PROJECT="$(discover_project || true)"
+fi
+if [ -z "$PROJECT" ] || [ ! -f "$PROJECT/project.godot" ]; then
+  err "no Godot project found. Use --project PATH, set GODOT_PACK_PROJECT,"
+  err "or run from a directory containing project.godot."
+  exit 2
+fi
+
+PYTHON_CMD="$(detect_python || true)"
+if [ -z "$PYTHON_CMD" ]; then
+  err "Python 3 required for JUnit XML parsing (tried python3, python, py -3)"
+  exit 2
+fi
+
+if [ ! -f "$JUNIT_PARSE" ]; then
+  err "junit_parse.py missing at $JUNIT_PARSE"
+  exit 2
+fi
+
+# ─── Pre-flight: is GUT installed in the target project? ─────────────
+# Detecting this before invoking Godot gives a much clearer error than
+# letting GUT's raw "File not found" stack trace bubble through.
+GUT_CMDLN="$PROJECT/addons/gut/gut_cmdln.gd"
+if [ ! -f "$GUT_CMDLN" ]; then
+  err "NEEDS_SETUP: GUT is not installed in the target project."
+  err ""
+  err "  Project:  $PROJECT"
+  err "  Expected: $GUT_CMDLN"
+  err ""
+  err "  Install GUT 9.6.0 via git submodule (recommended):"
+  err "    cd '$PROJECT'"
+  err "    git submodule add -b v9.6.0 https://github.com/bitwes/Gut.git addons/gut"
+  err "    git submodule update --init --recursive"
+  err ""
+  err "  Or plain clone (no submodule entanglement):"
+  err "    cd '$PROJECT'"
+  err "    git clone --depth 1 --branch v9.6.0 https://github.com/bitwes/Gut.git addons/gut"
+  err ""
+  err "  Note: do NOT install via the Godot Asset Library. The version"
+  err "  there is stale (v6.0.0 / Godot 4.5) and will not work on 4.6.x."
+  exit 2
+fi
+
+# ─── Pre-flight: does the tests directory contain any test_*.gd files? ─
+# GUT silently "succeeds" with zero tests when the dir is empty, which
+# would fool /ship into thinking the project has clean test coverage.
+TESTS_REL="${TESTS#res://}"
+TESTS_ABS="$PROJECT/$TESTS_REL"
+if [ -d "$TESTS_ABS" ]; then
+  TEST_FILE_COUNT=$(find "$TESTS_ABS" -type f -name 'test_*.gd' 2>/dev/null | wc -l | tr -d ' ')
+else
+  TEST_FILE_COUNT=0
+fi
+if [ "$TEST_FILE_COUNT" -eq 0 ]; then
+  err "NO_TESTS_FOUND: no test_*.gd files under $TESTS"
+  err ""
+  err "  Resolved tests dir: $TESTS_ABS"
+  err "  Expected pattern:   test_*.gd (GUT's default test prefix)"
+  err ""
+  err "  Add at least one test file matching GUT's convention:"
+  err "    # $TESTS_ABS/test_example.gd"
+  err "    extends GutTest"
+  err ""
+  err "    func test_sample():"
+  err "        assert_eq(1 + 1, 2)"
+  err ""
+  err "  GUT quick start: https://gut.readthedocs.io/en/latest/Quick-Start.html"
+  exit 4
+fi
+
+log "project:  $PROJECT"
+log "godot:    $GODOT_BIN"
+log "python:   $PYTHON_CMD"
+log "tests:    $TESTS ($TEST_FILE_COUNT file(s))"
+log "junit:    $JUNIT_OUT"
+
+# Resolve res://test-results/results.xml -> <project>/test-results/results.xml
+# so we can mkdir the parent directory before GUT runs. GUT won't create
+# missing parent dirs on its own.
+JUNIT_REL="${JUNIT_OUT#res://}"
+JUNIT_ABS="$PROJECT/$JUNIT_REL"
+JUNIT_ABS_WIN="$(posix_to_windows "$JUNIT_ABS")"
+JUNIT_PARENT="$(dirname "$JUNIT_ABS")"
+mkdir -p "$JUNIT_PARENT"
+rm -f "$JUNIT_ABS"
+
+# Silence the godot_pack_channel autoload during test runs. If the target
+# project also has /godot-run installed, the channel autoload would spin
+# up its 50ms polling timer + heartbeat files alongside GUT, creating
+# pointless background noise. The autoload respects this env var and
+# returns early from _ready() when it sees it.
+export GODOT_PACK_DISABLE_CHANNEL=1
+
+# ─── First-run import pass (populates GUT class registry) ────────────
+
+IMPORT_LOG="$JUNIT_PARENT/godot-import.log"
+if [ "$SKIP_IMPORT" -eq 0 ]; then
+  log "importing (populates GUT class registry)..."
+  if ! timeout "$TIMEOUT_SEC" "$GODOT_BIN" --headless --import --path "$PROJECT" > "$IMPORT_LOG" 2>&1; then
+    err "import pass failed or timed out, see $IMPORT_LOG"
+    tail -20 "$IMPORT_LOG" >&2 || true
+    exit 2
+  fi
+fi
+
+# ─── Run GUT ─────────────────────────────────────────────────────────
+
+RUN_LOG="$JUNIT_PARENT/godot-test.log"
+log "running GUT..."
+
+timeout "$TIMEOUT_SEC" "$GODOT_BIN" \
+  --headless -d \
+  --display-driver headless \
+  --audio-driver Dummy \
+  --disable-render-loop \
+  --path "$PROJECT" \
+  -s res://addons/gut/gut_cmdln.gd \
+  -gdir="$TESTS" \
+  -ginclude_subdirs \
+  -gexit \
+  -gjunit_xml_file="$JUNIT_OUT" \
+  > "$RUN_LOG" 2>&1
+GUT_EXIT=$?
+
+if [ "$GUT_EXIT" -eq 124 ]; then
+  err "GUT timed out after ${TIMEOUT_SEC}s"
+  tail -30 "$RUN_LOG" >&2
+  exit 3
+fi
+
+if [ ! -f "$JUNIT_ABS" ]; then
+  err "GUT did not produce JUnit XML at $JUNIT_ABS (exit=$GUT_EXIT)"
+  err "log tail:"
+  tail -30 "$RUN_LOG" >&2
+  exit 2
+fi
+
+# ─── Parse + report ──────────────────────────────────────────────────
+
+if [ "$JSON_MODE" -eq 1 ]; then
+  "$PYTHON_CMD" "$JUNIT_PARSE" "$JUNIT_ABS"
+  PARSE_EXIT=$?
+else
+  "$PYTHON_CMD" "$JUNIT_PARSE" --summary "$JUNIT_ABS"
+  PARSE_EXIT=$?
+  printf '  junit:    %s\n' "$JUNIT_ABS_WIN"
+  printf '  log:      %s\n' "$RUN_LOG"
+fi
+
+exit "$PARSE_EXIT"

@@ -1,0 +1,25 @@
+; Engine configuration file.
+; godot-pack test fixture — minimal Godot 4.6.2 project used to develop
+; and integration-test the /godot-run skill's autoload and CLI wrapper.
+
+config_version=5
+
+[application]
+
+config/name="godot-pack test fixture"
+run/main_scene="res://Main.tscn"
+config/features=PackedStringArray("4.6", "GL Compatibility")
+
+[autoload]
+
+GodotPackChannel="*res://autoloads/godot_pack_channel.gd"
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"

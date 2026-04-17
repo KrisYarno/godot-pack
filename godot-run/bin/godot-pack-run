@@ -1,0 +1,527 @@
+#!/usr/bin/env bash
+# godot-pack-run — CLI wrapper for the godot-pack command channel autoload.
+#
+# Spawns Godot as a child process against a target project that has the
+# godot_pack_channel.gd autoload installed, then sends commands via the
+# file channel and reads back results. Mirrors gstack /browse's
+# "persistent server + thin CLI" pattern, but the "server" is Godot
+# itself with the channel autoload.
+#
+# Usage:
+#   godot-pack-run launch [--project PATH] [--off-screen] [--resolution WxH|N]
+#                                            spawn Godot, wait for ready
+#   godot-pack-run status                    running? pid? project? resolution?
+#   godot-pack-run ping                      liveness check
+#   godot-pack-run get-state                 scene, node count, viewport, pid
+#   godot-pack-run screenshot NAME [--out-dir PATH]   capture PNG
+#   godot-pack-run goto SCENE_PATH           change to res://scenes/...
+#   godot-pack-run click X Y                 simulate left click at (x, y)
+#   godot-pack-run type TEXT                 simulate keyboard typing
+#   godot-pack-run wait-frames N             skip N frames
+#   godot-pack-run quit                      clean shutdown + cleanup
+#   godot-pack-run help                      this text
+#
+# Launch flags (v1.2):
+#   --off-screen         Position Godot window at (4000,4000) so it renders
+#                        (viewport active, screenshots work) but doesn't
+#                        show up on-screen or steal focus. Useful during
+#                        sprint-loop work where you want Godot capturing
+#                        QA screenshots in the background.
+#   --resolution WxH     Set Godot window resolution (e.g. 2560x1440 for
+#                        1440p, 1920x1080 for 1080p). Bare height like
+#                        "1440" auto-maps to 16:9 ("2560x1440"). Screenshots
+#                        capture at whatever resolution Godot was launched
+#                        with, so use this to get native-res captures for
+#                        Claude Opus 4.7 vision (which accepts up to 2576px
+#                        long edge without downscaling).
+#
+# Environment:
+#   GODOT_PACK_GODOT_BIN     path to Godot executable (required, no PATH fallback yet)
+#   GODOT_PACK_PROJECT       Godot project dir (default: auto-detect project.godot in CWD)
+#   GODOT_PACK_CHANNEL_DIR   override channel dir (default: ~/.godot-pack/projects/{slug}/godot-run-channel)
+#   GODOT_PACK_SLUG          override slug used for state dir (default: git repo basename or "unknown")
+#                            — used by godot-pack-run-mp to isolate multi-instance state
+#
+# State files:
+#   ~/.godot-pack/projects/{slug}/godot-run.pid           — running Godot PID
+#   ~/.godot-pack/projects/{slug}/godot-run-state.json    — launch state (project path,
+#                                                       resolution, off-screen flag,
+#                                                       launched_at). Enables
+#                                                       `status` from any CWD.
+#   ~/.godot-pack/projects/{slug}/godot-run-channel/      — file channel
+#     ready, heartbeat, command.json, result.json, screenshots/, godot.log
+
+set -u
+
+# ─── Config / discovery ──────────────────────────────────────────────
+
+GODOT_PACK_BIN="${GODOT_PACK_BIN:-$HOME/.claude/skills/godot-pack/bin}"
+
+# Convert POSIX /c/foo -> C:/foo. Pass-through on non-Git-Bash systems.
+posix_to_windows() {
+  local p="$1"
+  if [[ "$p" =~ ^/([a-zA-Z])/(.*)$ ]]; then
+    local drive="${BASH_REMATCH[1]}"
+    local rest="${BASH_REMATCH[2]}"
+    printf '%s' "${drive^^}:/$rest"
+  else
+    printf '%s' "$p"
+  fi
+}
+
+discover_godot_bin() {
+  if [ -n "${GODOT_PACK_GODOT_BIN:-}" ] && [ -x "$GODOT_PACK_GODOT_BIN" ]; then
+    printf '%s' "$GODOT_PACK_GODOT_BIN"
+    return 0
+  fi
+  if command -v godot >/dev/null 2>&1; then
+    command -v godot
+    return 0
+  fi
+  return 1
+}
+
+discover_project() {
+  if [ -n "${GODOT_PACK_PROJECT:-}" ] && [ -f "$GODOT_PACK_PROJECT/project.godot" ]; then
+    printf '%s' "$GODOT_PACK_PROJECT"
+    return 0
+  fi
+  if [ -f "$PWD/project.godot" ]; then
+    printf '%s' "$PWD"
+    return 0
+  fi
+  return 1
+}
+
+resolve_slug() {
+  if [ -x "$GODOT_PACK_BIN/godot-pack-slug" ]; then
+    local slug_out
+    slug_out=$("$GODOT_PACK_BIN/godot-pack-slug" 2>/dev/null | grep '^SLUG=' | cut -d= -f2)
+    if [ -n "$slug_out" ]; then
+      printf '%s' "$slug_out"
+      return 0
+    fi
+  fi
+  if command -v git >/dev/null 2>&1; then
+    local root
+    root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+    if [ -n "$root" ]; then
+      basename "$root"
+      return 0
+    fi
+  fi
+  printf '%s' "unknown"
+}
+
+SLUG="${GODOT_PACK_SLUG:-$(resolve_slug)}"
+PROJ_STATE_DIR="$HOME/.godot-pack/projects/$SLUG"
+PID_FILE="$PROJ_STATE_DIR/godot-run.pid"
+SEQ_FILE="$PROJ_STATE_DIR/godot-run.seq"
+STATE_FILE="$PROJ_STATE_DIR/godot-run-state.json"
+
+# Channel dir: user override, else gstack project state, always Windows-native
+if [ -n "${GODOT_PACK_CHANNEL_DIR:-}" ]; then
+  CHANNEL_DIR="$GODOT_PACK_CHANNEL_DIR"
+else
+  CHANNEL_DIR="$PROJ_STATE_DIR/godot-run-channel"
+fi
+CHANNEL_DIR_WIN="$(posix_to_windows "$CHANNEL_DIR")"
+
+# ─── Low-level helpers ───────────────────────────────────────────────
+
+err() { printf '[godot-pack-run] %s\n' "$*" >&2; }
+log() { printf '[godot-pack-run] %s\n' "$*"; }
+
+ensure_dirs() {
+  mkdir -p "$PROJ_STATE_DIR" "$CHANNEL_DIR" "$CHANNEL_DIR/screenshots"
+}
+
+next_seq() {
+  local n=1
+  if [ -f "$SEQ_FILE" ]; then
+    n=$(( $(cat "$SEQ_FILE") + 1 ))
+  fi
+  printf '%s\n' "$n" > "$SEQ_FILE"
+  printf '%s' "$n"
+}
+
+process_alive() {
+  local pid="$1"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+read_pid() {
+  if [ -f "$PID_FILE" ]; then
+    cat "$PID_FILE"
+  fi
+}
+
+is_running() {
+  local pid
+  pid="$(read_pid)"
+  process_alive "$pid"
+}
+
+clean_stale_pid() {
+  if [ -f "$PID_FILE" ]; then
+    local pid
+    pid="$(read_pid)"
+    if ! process_alive "$pid"; then
+      rm -f "$PID_FILE" "$STATE_FILE"
+    fi
+  fi
+}
+
+# ─── Command send / recv ─────────────────────────────────────────────
+
+send_command() {
+  local cmd="$1"
+  local args_json="${2:-\{\}}"
+  local timeout_sec="${3:-10}"
+
+  clean_stale_pid
+  if ! is_running; then
+    err "Godot is not running. Run: godot-pack-run launch"
+    return 2
+  fi
+
+  ensure_dirs
+  local seq
+  seq="$(next_seq)"
+  local payload
+  payload=$(printf '{"seq":%s,"cmd":"%s","args":%s}' "$seq" "$cmd" "$args_json")
+
+  # Clear previous result to avoid reading stale data
+  rm -f "$CHANNEL_DIR/result.json"
+
+  # Atomic write via .tmp + mv
+  printf '%s' "$payload" > "$CHANNEL_DIR/command.json.tmp"
+  mv "$CHANNEL_DIR/command.json.tmp" "$CHANNEL_DIR/command.json"
+
+  # Poll for the matching result (10 per second)
+  local max_iter=$(( timeout_sec * 10 ))
+  local i=0
+  while [ "$i" -lt "$max_iter" ]; do
+    if [ -f "$CHANNEL_DIR/result.json" ]; then
+      local got_seq
+      got_seq=$(grep -o '"seq":[0-9-]*' "$CHANNEL_DIR/result.json" | head -1 | cut -d: -f2)
+      if [ "$got_seq" = "$seq" ]; then
+        cat "$CHANNEL_DIR/result.json"
+        echo ""
+        local ok
+        ok=$(grep -o '"ok":\(true\|false\)' "$CHANNEL_DIR/result.json" | head -1 | cut -d: -f2)
+        [ "$ok" = "true" ] && return 0 || return 1
+      fi
+    fi
+    sleep 0.1
+    i=$(( i + 1 ))
+  done
+  err "timeout waiting for seq=$seq cmd=$cmd after ${timeout_sec}s"
+  return 3
+}
+
+# ─── Subcommands ─────────────────────────────────────────────────────
+
+cmd_launch() {
+  local project=""
+  local off_screen=0
+  local resolution=""   # e.g. "2560x1440" or bare "1440"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --project) project="$2"; shift 2 ;;
+      --off-screen|--offscreen) off_screen=1; shift ;;
+      --resolution)
+        resolution="$2"; shift 2 ;;
+      --resolution=*)
+        resolution="${1#--resolution=}"; shift ;;
+      *) project="$1"; shift ;;
+    esac
+  done
+
+  # Normalize `--resolution 1440` (bare number = 16:9 height → 2560x1440 style)
+  if [[ "$resolution" =~ ^[0-9]+$ ]]; then
+    # Common aspect ratios: 1440→2560x1440, 1080→1920x1080, 720→1280x720
+    case "$resolution" in
+      1440) resolution="2560x1440" ;;
+      1080) resolution="1920x1080" ;;
+      720)  resolution="1280x720"  ;;
+      *)    resolution="$((resolution * 16 / 9))x${resolution}" ;;
+    esac
+  fi
+  if [ -n "$resolution" ] && ! [[ "$resolution" =~ ^[0-9]+x[0-9]+$ ]]; then
+    err "invalid --resolution: expected WIDTHxHEIGHT or bare height (e.g. 1440), got: $resolution"
+    return 1
+  fi
+
+  if [ -z "$project" ]; then
+    project="$(discover_project || true)"
+  fi
+  if [ -z "$project" ] || [ ! -f "$project/project.godot" ]; then
+    err "no Godot project found. Pass --project PATH, set GODOT_PACK_PROJECT,"
+    err "or run from a directory containing project.godot."
+    return 1
+  fi
+
+  local godot
+  godot="$(discover_godot_bin || true)"
+  if [ -z "$godot" ]; then
+    err "GODOT_PACK_GODOT_BIN not set and 'godot' not on PATH."
+    err "Example: export GODOT_PACK_GODOT_BIN=/c/path/to/Godot_v4.6.2-stable_win64_console.exe"
+    return 1
+  fi
+
+  clean_stale_pid
+  if is_running; then
+    log "Godot already running (pid $(read_pid))"
+    return 0
+  fi
+
+  ensure_dirs
+  rm -f "$CHANNEL_DIR/ready" "$CHANNEL_DIR/result.json" "$CHANNEL_DIR/command.json" \
+        "$CHANNEL_DIR/command.processing"
+
+  # Build the Godot argv. Order: project path, then optional launch flags.
+  local godot_args=( --path "$project" )
+  if [ -n "$resolution" ]; then
+    godot_args+=( --resolution "$resolution" )
+  fi
+  if [ "$off_screen" = "1" ]; then
+    # Push the window off any typical monitor configuration. Window still
+    # renders (viewport is active, screenshots work), just not on-screen.
+    # 4000,4000 is well beyond a triple-monitor 4K setup.
+    godot_args+=( --position 4000,4000 )
+  fi
+
+  # GODOT_PACK_EXTRA_ARGS lets callers (e.g. godot-pack-run-mp) inject
+  # additional Godot CLI args — dev-netcode flags, --rendering-driver, etc.
+  if [ -n "${GODOT_PACK_EXTRA_ARGS:-}" ]; then
+    # shellcheck disable=SC2206
+    local extra=( ${GODOT_PACK_EXTRA_ARGS} )
+    godot_args+=( "${extra[@]}" )
+  fi
+
+  log "launching Godot ($godot)"
+  log "  project   : $project"
+  log "  channel   : $CHANNEL_DIR_WIN"
+  log "  log       : $CHANNEL_DIR/godot.log"
+  [ -n "$resolution" ]  && log "  resolution: $resolution"
+  [ "$off_screen" = "1" ] && log "  off-screen: yes (window at 4000,4000)"
+
+  # Pass the Windows-native channel dir so Godot's DirAccess APIs don't
+  # trip on POSIX /c/... style paths.
+  export GODOT_PACK_CHANNEL_DIR="$CHANNEL_DIR_WIN"
+
+  # Spawn Godot in background. `disown` detaches so it survives this shell.
+  "$godot" "${godot_args[@]}" > "$CHANNEL_DIR/godot.log" 2>&1 &
+  local pid=$!
+  printf '%s\n' "$pid" > "$PID_FILE"
+  disown "$pid" 2>/dev/null || true
+
+  # Persist launch state so `status` works from any CWD later.
+  local launched_at
+  launched_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  cat > "$STATE_FILE" <<STATE
+{
+  "project": "$project",
+  "godot_bin": "$godot",
+  "pid": $pid,
+  "launched_at": "$launched_at",
+  "resolution": "${resolution:-}",
+  "off_screen": $([ "$off_screen" = "1" ] && echo "true" || echo "false"),
+  "channel_dir": "$CHANNEL_DIR_WIN"
+}
+STATE
+
+  # Wait up to 15s for the ready marker
+  local i=0
+  while [ "$i" -lt 60 ]; do
+    if [ -f "$CHANNEL_DIR/ready" ]; then
+      log "ready (pid $pid, ${i} * 250ms)"
+      cat "$CHANNEL_DIR/ready"
+      echo ""
+      return 0
+    fi
+    if ! process_alive "$pid"; then
+      err "Godot exited before ready marker appeared. Check log:"
+      err "  $CHANNEL_DIR/godot.log"
+      tail -10 "$CHANNEL_DIR/godot.log" >&2 || true
+      rm -f "$PID_FILE"
+      return 1
+    fi
+    sleep 0.25
+    i=$(( i + 1 ))
+  done
+
+  err "timeout waiting for ready marker after 15s"
+  kill -9 "$pid" 2>/dev/null || true
+  rm -f "$PID_FILE"
+  return 1
+}
+
+cmd_status() {
+  clean_stale_pid
+  printf 'slug:        %s\n' "$SLUG"
+  printf 'godot bin:   %s\n' "$(discover_godot_bin 2>/dev/null || echo '(not found)')"
+
+  # Project: prefer persisted state (from last launch) over CWD-based discovery.
+  # This lets `status` work from any directory — you can run from /tmp and
+  # still see "we launched this project an hour ago."
+  local persisted_project=""
+  local persisted_res=""
+  local persisted_off=""
+  local persisted_launched_at=""
+  if [ -f "$STATE_FILE" ]; then
+    persisted_project=$(grep -o '"project": "[^"]*"' "$STATE_FILE" 2>/dev/null | head -1 | cut -d'"' -f4)
+    persisted_res=$(grep -o '"resolution": "[^"]*"' "$STATE_FILE" 2>/dev/null | head -1 | cut -d'"' -f4)
+    persisted_off=$(grep -o '"off_screen": [^,}]*' "$STATE_FILE" 2>/dev/null | head -1 | cut -d: -f2 | tr -d ' ')
+    persisted_launched_at=$(grep -o '"launched_at": "[^"]*"' "$STATE_FILE" 2>/dev/null | head -1 | cut -d'"' -f4)
+  fi
+  local detected_project
+  detected_project="$(discover_project 2>/dev/null || true)"
+
+  if [ -n "$persisted_project" ]; then
+    printf 'project:     %s (from launch state)\n' "$persisted_project"
+    if [ -n "$detected_project" ] && [ "$detected_project" != "$persisted_project" ]; then
+      printf '  (note: CWD-detected project differs: %s)\n' "$detected_project"
+    fi
+  elif [ -n "$detected_project" ]; then
+    printf 'project:     %s (CWD-detected)\n' "$detected_project"
+  else
+    printf 'project:     (not detected — no persisted state, no project.godot in CWD)\n'
+  fi
+
+  printf 'pid file:    %s\n' "$PID_FILE"
+  printf 'state file:  %s\n' "$STATE_FILE"
+  printf 'channel:     %s\n' "$CHANNEL_DIR_WIN"
+  if is_running; then
+    printf 'running:     yes (pid %s)\n' "$(read_pid)"
+    if [ -n "$persisted_launched_at" ]; then
+      printf 'launched at: %s\n' "$persisted_launched_at"
+    fi
+    if [ -n "$persisted_res" ]; then
+      printf 'resolution:  %s\n' "$persisted_res"
+    fi
+    if [ "$persisted_off" = "true" ]; then
+      printf 'off-screen:  yes (window at 4000,4000)\n'
+    fi
+    if [ -f "$CHANNEL_DIR/heartbeat" ]; then
+      printf 'heartbeat:   %s\n' "$(cat "$CHANNEL_DIR/heartbeat")"
+    fi
+  else
+    printf 'running:     no\n'
+  fi
+}
+
+cmd_screenshot() {
+  local name="${1:-screenshot}"
+  local out_dir="$CHANNEL_DIR_WIN/screenshots"
+  if [ $# -ge 2 ]; then
+    shift
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --out-dir) out_dir="$(posix_to_windows "$2")"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+  fi
+  # Sanitize name for JSON embedding (strip quotes and backslashes)
+  name=$(printf '%s' "$name" | tr -d '"\\')
+  send_command "screenshot" "$(printf '{"name":"%s","out_dir":"%s"}' "$name" "$out_dir")"
+}
+
+cmd_goto() {
+  local scene="${1:-}"
+  if [ -z "$scene" ]; then
+    err "usage: godot-pack-run goto SCENE_PATH (e.g. res://scenes/Main.tscn)"
+    return 1
+  fi
+  send_command "goto_scene" "$(printf '{"path":"%s"}' "$scene")"
+}
+
+cmd_click() {
+  local x="${1:-}"
+  local y="${2:-}"
+  if [ -z "$x" ] || [ -z "$y" ]; then
+    err "usage: godot-pack-run click X Y"
+    return 1
+  fi
+  send_command "click_at" "$(printf '{"x":%s,"y":%s}' "$x" "$y")"
+}
+
+cmd_type() {
+  local text="${1:-}"
+  # JSON-escape backslashes and double quotes
+  local escaped
+  escaped=$(printf '%s' "$text" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  send_command "type_text" "$(printf '{"text":"%s"}' "$escaped")"
+}
+
+cmd_wait_frames() {
+  local n="${1:-1}"
+  send_command "wait_frames" "$(printf '{"n":%s}' "$n")"
+}
+
+cmd_quit() {
+  clean_stale_pid
+  if ! is_running; then
+    log "not running"
+    rm -f "$STATE_FILE"
+    return 0
+  fi
+  local pid
+  pid="$(read_pid)"
+
+  # Ask the autoload to quit cleanly
+  send_command "quit" "{}" 5 >/dev/null || true
+
+  # Wait for the process to die
+  local i=0
+  while [ "$i" -lt 40 ]; do
+    if ! process_alive "$pid"; then
+      rm -f "$PID_FILE" "$STATE_FILE"
+      log "exited (pid $pid)"
+      return 0
+    fi
+    sleep 0.25
+    i=$(( i + 1 ))
+  done
+
+  # Fall back to force kill
+  err "clean shutdown timed out, force-killing pid $pid"
+  kill -9 "$pid" 2>/dev/null || true
+  rm -f "$PID_FILE" "$STATE_FILE"
+  return 1
+}
+
+usage() {
+  sed -n '2,20p' "$0" | sed 's/^# //; s/^#//'
+}
+
+# ─── Dispatcher ──────────────────────────────────────────────────────
+
+if [ $# -eq 0 ]; then
+  usage
+  exit 1
+fi
+
+sub="$1"
+shift
+
+case "$sub" in
+  launch|start)          cmd_launch "$@" ;;
+  status|info)           cmd_status ;;
+  ping)                  send_command "ping" "{}" ;;
+  get-state|state)       send_command "get_state" "{}" ;;
+  screenshot|shot)       cmd_screenshot "$@" ;;
+  goto|goto-scene)       cmd_goto "$@" ;;
+  click|click-at)        cmd_click "$@" ;;
+  type|type-text)        cmd_type "$@" ;;
+  wait-frames|wait)      cmd_wait_frames "$@" ;;
+  quit|stop|kill)        cmd_quit ;;
+  help|--help|-h)        usage ;;
+  *)
+    err "unknown subcommand: $sub"
+    usage >&2
+    exit 1
+    ;;
+esac

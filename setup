@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# setup — register godot-pack skills into ~/.claude/skills/
+#
+# Idempotent: re-running copies fresh SKILL.md + references/ + templates/ from
+# this repo over any previous registrations. Safe to run after every git pull.
+#
+# What it does:
+#   1. Verifies required tools (git, bash, python3/python/py).
+#   2. Copies each skill's SKILL.md + references/ + templates/ from this repo
+#      into ~/.claude/skills/{skill-name}/ so Claude Code auto-discovers them.
+#   3. Makes bin/ scripts executable.
+#   4. Bootstraps godot-api's doc_api/ (~14 MB, one-time, sparse clones Godot
+#      source and runs the XML→Markdown converter twice).
+#
+# What it does NOT do:
+#   - Install Godot (you provide the binary path via GODOT_PACK_GODOT_BIN).
+#   - Install GUT into your target project (one-time per-project; see README).
+#   - Configure hooks, settings, or anything inside ~/.claude/.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CLAUDE_SKILLS="$HOME/.claude/skills"
+
+# Map each internal subfolder → registered skill name.
+# godot-api → godot-pack-api is the only rename (to avoid collision with any
+# other Godot skill that uses the "godot-api" slot).
+declare -A SKILLS=(
+  ["godot-api"]="godot-pack-api"
+  ["godot-run"]="godot-run"
+  ["godot-qa"]="godot-qa"
+  ["godot-test"]="godot-test"
+  ["plan-godot-review"]="plan-godot-review"
+  ["plan-godot-multiplayer-review"]="plan-godot-multiplayer-review"
+  ["review-godot-code"]="review-godot-code"
+  ["review-godot-mp-code"]="review-godot-mp-code"
+)
+
+log() { printf '[godot-pack setup] %s\n' "$*"; }
+warn() { printf '[godot-pack setup] WARN: %s\n' "$*" >&2; }
+die() { printf '[godot-pack setup] ERROR: %s\n' "$*" >&2; exit 1; }
+
+# ─── Prereq check ─────────────────────────────────────────────────────
+
+log "checking prerequisites…"
+command -v git >/dev/null 2>&1 || die "git not on PATH"
+command -v bash >/dev/null 2>&1 || die "bash not on PATH"
+
+# Python3 / python / py — godot-api's converter needs one.
+if command -v python3 >/dev/null 2>&1; then
+  PY_BIN=python3
+elif command -v python >/dev/null 2>&1; then
+  PY_BIN=python
+elif command -v py >/dev/null 2>&1; then
+  PY_BIN="py -3"
+else
+  die "no python found (need python3, python, or 'py -3')"
+fi
+log "python: $PY_BIN"
+
+# Make bin scripts executable.
+chmod +x "$SCRIPT_DIR/bin/godot-pack-slug" "$SCRIPT_DIR/bin/godot-pack-timeline-log"
+chmod +x "$SCRIPT_DIR/godot-run/bin/godot-pack-run" "$SCRIPT_DIR/godot-run/bin/godot-pack-run-mp"
+chmod +x "$SCRIPT_DIR/godot-test/bin/godot-pack-test" 2>/dev/null || true
+
+# ─── Register skills ──────────────────────────────────────────────────
+
+log "registering skills at $CLAUDE_SKILLS/"
+mkdir -p "$CLAUDE_SKILLS"
+
+for src in "${!SKILLS[@]}"; do
+  registered="${SKILLS[$src]}"
+  src_dir="$SCRIPT_DIR/$src"
+  dst_dir="$CLAUDE_SKILLS/$registered"
+
+  [ -f "$src_dir/SKILL.md" ] || { warn "missing $src/SKILL.md, skipping"; continue; }
+
+  mkdir -p "$dst_dir"
+  cp "$src_dir/SKILL.md" "$dst_dir/SKILL.md"
+
+  # Copy references/ if present.
+  if [ -d "$src_dir/references" ]; then
+    mkdir -p "$dst_dir/references"
+    cp -f "$src_dir/references"/*.md "$dst_dir/references/" 2>/dev/null || true
+  fi
+
+  # Copy templates/ if present.
+  if [ -d "$src_dir/templates" ]; then
+    mkdir -p "$dst_dir/templates"
+    cp -f "$src_dir/templates"/*.md "$dst_dir/templates/" 2>/dev/null || true
+  fi
+
+  log "  $src → $registered/"
+done
+
+# ─── godot-api doc_api/ bootstrap ─────────────────────────────────────
+
+if [ ! -f "$SCRIPT_DIR/godot-api/doc_api/.manifest.json" ]; then
+  log "bootstrapping godot-api/doc_api/ (one-time, ~30–60s)…"
+  if [ -x "$SCRIPT_DIR/godot-api/tools/ensure_doc_api.sh" ]; then
+    bash "$SCRIPT_DIR/godot-api/tools/ensure_doc_api.sh" || \
+      warn "doc_api/ bootstrap failed — run manually: bash $SCRIPT_DIR/godot-api/tools/ensure_doc_api.sh"
+  else
+    warn "ensure_doc_api.sh not found or not executable — /godot-pack-api won't work until you run it"
+  fi
+else
+  log "godot-api/doc_api/ already bootstrapped (skipping)"
+fi
+
+# ─── Env var hint ─────────────────────────────────────────────────────
+
+if [ -z "${GODOT_PACK_GODOT_BIN:-}" ] && ! command -v godot >/dev/null 2>&1; then
+  cat >&2 <<'HINT'
+
+[godot-pack setup] next step — set GODOT_PACK_GODOT_BIN in your shell profile:
+
+  # ~/.bashrc or ~/.zshrc
+  export GODOT_PACK_GODOT_BIN="/c/path/to/Godot_v4.6.2-stable_win64_console.exe"
+
+On Windows, use the _console.exe variant so stdout/stderr are visible.
+If the target project uses GodotSteam, point to your custom GodotSteam build.
+
+HINT
+fi
+
+log "setup complete. 8 skills registered at $CLAUDE_SKILLS/"

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# godot-pack-timeline-log — append a timeline event to the project timeline
+# Usage: godot-pack-timeline-log '{"skill":"review","event":"started","branch":"main"}'
+#
+# Session timeline: local-only, never sent anywhere.
+# Required fields: skill, event (started|completed).
+# Optional: branch, outcome, duration_s, session, ts.
+# Validation failure → skip silently (non-blocking).
+#
+# Pure-bash replacement for gstack-timeline-log — no bun/node required.
+# Validation is "contains skill and event field markers" (good enough
+# for well-formed JSON emitted by the shipped skills).
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+eval "$("$SCRIPT_DIR/godot-pack-slug" 2>/dev/null)"
+GODOT_PACK_HOME="${GODOT_PACK_HOME:-$HOME/.godot-pack}"
+mkdir -p "$GODOT_PACK_HOME/projects/${SLUG:-unknown}"
+
+INPUT="${1:-}"
+
+# Minimal validation: must contain "skill" and "event" field markers.
+if ! printf '%s' "$INPUT" | grep -q '"skill"[[:space:]]*:' || \
+   ! printf '%s' "$INPUT" | grep -q '"event"[[:space:]]*:'; then
+  exit 0
+fi
+
+# Inject ISO timestamp if not present. sed insertion right after the
+# opening `{` — safe for single-object JSON emitted by the skills.
+if ! printf '%s' "$INPUT" | grep -q '"ts"[[:space:]]*:'; then
+  TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  INPUT=$(printf '%s' "$INPUT" | sed "s|^{|{\"ts\":\"$TS\",|")
+fi
+
+echo "$INPUT" >> "$GODOT_PACK_HOME/projects/${SLUG:-unknown}/timeline.jsonl"
