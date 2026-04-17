@@ -200,7 +200,7 @@ At the end of the lookup, return one of:
 
 ## Telemetry
 
-This skill logs completion to the shared gstack timeline. Include this at the
+This skill logs completion to the godot-pack timeline. Include this at the
 end of a lookup session:
 
 ```bash

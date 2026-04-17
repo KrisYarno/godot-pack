@@ -1164,7 +1164,7 @@ fix, not another patch."
 ## Review log
 
 After producing the completion summary, persist the review result
-to the gstack project state:
+to the godot-pack project state:
 
 ```bash
 _REVIEW_OUT="$_PROJ/${_BRANCH}-reviews.jsonl"

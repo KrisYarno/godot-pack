@@ -250,7 +250,7 @@ At the end of a `/godot-run` workflow, report one of:
 
 ## Telemetry
 
-At the end of the workflow, log completion to the shared gstack timeline:
+At the end of the workflow, log completion to the godot-pack timeline:
 
 ```bash
 _TEL_DUR=$(( $(date +%s) - _TEL_START ))

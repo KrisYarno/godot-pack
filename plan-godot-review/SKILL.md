@@ -803,7 +803,7 @@ were previously problematic.
 ## Review log
 
 After producing the completion summary, persist the review result to
-the gstack project state:
+the godot-pack project state:
 
 ```bash
 _REVIEW_OUT="$_PROJ/${_BRANCH}-reviews.jsonl"
